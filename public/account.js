@@ -33,14 +33,40 @@ function setBusy(value) {
   $("logout-button").disabled = value;
   $("submit-button").textContent = value ? "One moment…" : mode === "login" ? "Sign in" : "Create account";
 }
+function updateRemember() {
+  $("remember-label").hidden = mode === "login" && $("email").value.trim().toLowerCase() === "admin";
+}
+$("email").addEventListener("input", updateRemember);
 function showUser(user, focus = false) {
+  const account = { signedIn: !!user, accountKey: user?.email || null };
+  // Modules can initialize after the first session response. Keep the same
+  // account identity available to late listeners as well as future events.
+  window.wardrobeWishAccount = account;
+  document.dispatchEvent(new CustomEvent("wardrobewish:account", { detail: account }));
   $("open-account").textContent = user ? "Account" : "Sign in";
   $("auth-view").hidden = !!user;
   $("member-view").hidden = !user;
   $("account").setAttribute("aria-labelledby", user ? "member-title" : "form-title");
+  $("admin-overview").hidden = user?.role !== "admin";
+  $("admin-totals").textContent = "";
+  $("member-email").textContent = "";
+  $("member-provider").textContent = "";
   if (user) {
-    $("member-email").textContent = user.email;
-    $("member-provider").textContent = user.provider === "google" ? "Connected with Google" : "Email account";
+    $("member-email").textContent = user.username || user.email;
+    $("member-provider").textContent = user.role === "admin" ? "Administrator" : user.provider === "google" ? "Connected with Google" : "Email account";
+    if (user.role === "admin") {
+      $("admin-totals").textContent = "Loading site totals…";
+      fetch("/api/auth/overview", { cache: "no-store" }).then(async response => {
+        if (!response.ok) throw new Error();
+        const totals = await response.json();
+        if (window.wardrobeWishAccount === account) {
+          $("admin-totals").textContent = [ [totals.accounts, "account"], [totals.wardrobes, "wardrobe"], [totals.items, "wishlist item"] ]
+            .map(([count, label]) => count + " " + label + (count === 1 ? "" : "s")).join(" · ");
+        }
+      }).catch(() => {
+        if (window.wardrobeWishAccount === account) $("admin-totals").textContent = "Couldn’t load site totals.";
+      });
+    }
     $("password").value = "";
     if (focus) $("member-title").focus();
   }
@@ -59,7 +85,7 @@ async function post(path, data) {
   const response = await fetch(path, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(data) });
   const result = await response.json();
   if (!response.ok) {
-    if (response.status === 403) await bootstrap();
+    if (response.status === 403 || response.status === 401) await bootstrap();
     throw new Error(result.error || "Something went wrong. Please try again.");
   }
   return result;
@@ -78,6 +104,11 @@ $("auth-form").addEventListener("submit", async (event) => {
 $("switch-mode").addEventListener("click", () => {
   mode = mode === "login" ? "signup" : "login";
   const signup = mode === "signup";
+  $("login-label").textContent = signup ? "Email address" : "Email or username";
+  $("email").type = signup ? "email" : "text";
+  $("email").autocomplete = signup ? "email" : "username";
+  $("email").placeholder = signup ? "you@example.com" : "Email or username";
+  updateRemember();
   $("form-title").textContent = signup ? "Create an account" : "Sign in";
   $("form-intro").textContent = signup ? "Start with your email and a password." : "Welcome back to WardrobeWish.";
   $("switch-copy").textContent = signup ? "Already have an account?" : "New to WardrobeWish?";
@@ -122,7 +153,7 @@ function openDialog(title, paragraphs) {
   $("info-dialog").showModal();
   overlayChanged();
 }
-$("privacy-button").addEventListener("click", () => openDialog("Your space. Your details.", ["WardrobeWish stores your email address and a salted, one-way password hash to keep your account working. If you choose Google, we receive your verified email and Google account identifier; we never receive your Google password.", "Essential cookies keep you signed in and protect your account. We do not use advertising trackers on this page. Signing out removes this browser’s active session."]));
+$("privacy-button").addEventListener("click", () => openDialog("Your space. Your details.", ["WardrobeWish stores your email address and a salted, one-way password hash to keep your account working. If you choose Google, we receive your verified email and Google account identifier; we never receive your Google password.", "Your saved model appearance, height and optional body measurements, clothes catalog, garment measurements, and outfit presets are stored with your account, alongside wardrobes, product links, sizes, colors, target prices, and alert preferences. Price checks need a connected live data source. Email alerts need a configured sender and a verified recipient.", "Essential cookies keep you signed in and protect your account. We do not use advertising trackers on this page. Signing out removes this browser’s active session."]));
 $("dialog-close").addEventListener("click", () => $("info-dialog").close());
 $("dialog-done").addEventListener("click", () => $("info-dialog").close());
 $("info-dialog").addEventListener("close", overlayChanged);

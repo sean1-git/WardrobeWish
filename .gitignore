@@ -11,6 +11,7 @@
 
 # Generated builds and framework state
 /dist/
+/public/vendor/three/
 /.next/
 /.vinext/
 /out/
@@ -67,6 +68,18 @@ service-account*.json
 # Checkout-local tool state
 /.wrangler/
 /.sites-runtime/
+/.sites-checkout/
+/.openai/*
+!/.openai/hosting.json
+.wrangler.env*
+*.local.json
+*.secrets.json
+*.sql.gz
+*.tar.gz
+*.zip
+*.bak
+*.gitleaks.json
+gitleaks*.json
 
 # Workspace scaffolding and publication archives
 /.agents/

@@ -2,14 +2,15 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { randomToken, digest, hashPassword, verifyPassword, safeEqual } from "./password";
 import { secureResponse } from "./security";
 
-export type AuthEnv = { DB?: D1Database; APP_ORIGIN?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string };
-type Session = { token_hash: string; user_id: string | null; csrf_hash: string; expires_at: number };
-type User = { id: string; email: string; password_hash: string | null; google_subject: string | null };
+export type AuthEnv = { DB?: D1Database; APP_ORIGIN?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_OWNER_EMAIL?: string; ADMIN_PASSWORD_HASH?: string };
+type User = { id: string; email: string; username: string | null; role: string; password_hash: string | null; google_subject: string | null };
+type Identity = Omit<User, "password_hash">;
+type Session = { token_hash: string; user_id: string | null; csrf_hash: string; expires_at: number; user: Identity | null };
 type Flow = { state_hash: string; session_hash: string; verifier: string; nonce_hash: string; expires_at: number };
 const GOOGLE_KEYS = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 const now = () => Math.floor(Date.now() / 1000);
 const json = (data: unknown, status = 200, headers?: HeadersInit) => Response.json(data, { status, headers });
-class AuthError extends Error {
+export class AuthError extends Error {
   constructor(public status: number, message: string, public retryAfter?: number) { super(message); }
 }
 function origin(request: Request, env: AuthEnv) {
@@ -28,11 +29,28 @@ function cookieName(request: Request) { return new URL(request.url).protocol ===
 function sessionCookie(request: Request, token: string, seconds: number) {
   return `${cookieName(request)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${seconds}${new URL(request.url).protocol === "https:" ? "; Secure" : ""}`;
 }
-async function readSession(request: Request, db: D1Database): Promise<Session | null> {
+// Sites authenticates the visitor and supplies these headers at its trusted edge.
+// The app's email form and its session cookie alone cannot grant administrator access.
+function siteOwner(request: Request, env: AuthEnv) {
+  const owner = env.ADMIN_OWNER_EMAIL?.trim().toLowerCase();
+  if (!owner || !env.ADMIN_PASSWORD_HASH || !request.headers.get("oai-authenticated-user-id")) return null;
+  return request.headers.get("oai-authenticated-user-email")?.trim().toLowerCase() === owner ? owner : null;
+}
+function publicUser(user: Identity) {
+  return { email: user.email, username: user.username, role: user.role,
+    provider: user.role === "admin" ? "admin" : user.google_subject ? "google" : "email" };
+}
+async function readSession(request: Request, db: D1Database, env: AuthEnv): Promise<Session | null> {
   const name = cookieName(request);
   const token = (request.headers.get("Cookie") || "").split(";").map(x => x.trim()).find(x => x.startsWith(name + "="))?.slice(name.length + 1);
   if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
-  return db.prepare("SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?").bind(digest(token), now()).first<Session>();
+  const row = await db.prepare(`SELECT s.token_hash, s.user_id, s.csrf_hash, s.expires_at, u.email, u.username, u.role, u.google_subject
+    FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?`)
+    .bind(digest(token), now()).first<Omit<Session, "user"> & Omit<Identity, "id">>();
+  if (!row || (row.user_id && !row.email)) return null;
+  if (row.role === "admin" && (row.username !== "admin" || row.email !== siteOwner(request, env))) return null;
+  const user = row.user_id ? { id: row.user_id, email: row.email, username: row.username, role: row.role, google_subject: row.google_subject } : null;
+  return { ...row, user };
 }
 function ip(request: Request) {
   // On deployment, CF-Connecting-IP is supplied by the trusted Cloudflare edge.
@@ -63,7 +81,7 @@ async function newSession(request: Request, db: D1Database, userId: string | nul
   await db.batch(statements);
   return { csrf, cookie: sessionCookie(request, token, seconds) };
 }
-async function readJson(request: Request): Promise<Record<string, unknown>> {
+export async function readJson(request: Request): Promise<Record<string, unknown>> {
   if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json") throw new AuthError(415, "Please submit the sign-in form.");
   if (Number(request.headers.get("Content-Length") || 0) > 4096) throw new AuthError(413, "This request is too large.");
   const reader = request.body?.getReader();
@@ -89,6 +107,17 @@ function validateCsrf(request: Request, env: AuthEnv, session: Session | null) {
     throw new AuthError(403, "Your sign-in form has expired. Refresh the page and try again.");
   }
 }
+// Shared authorization boundary for user-owned application data. Never accept a
+// user ID from the caller and never rotate CSRF tokens during normal API reads.
+export async function requireMember(request: Request, env: AuthEnv) {
+  if (!env.DB) throw new AuthError(503, "Your wardrobe is temporarily unavailable.");
+  const session = await readSession(request, env.DB, env);
+  if (!session?.user) throw new AuthError(401, "Sign in to open your wardrobe.");
+  const user = session.user;
+  if (request.method !== "GET") validateCsrf(request, env, session);
+  await limit(env.DB, `wardrobe:${request.method === "GET" ? "read" : "write"}:${user.id}`, request.method === "GET" ? 180 : 90);
+  return { db: env.DB, user };
+}
 function credentials(body: Record<string, unknown>, signup: boolean) {
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
@@ -100,24 +129,37 @@ async function handle(request: Request, env: AuthEnv): Promise<Response> {
   const db = env.DB;
   if (!db) throw new AuthError(503, "Sign-in is temporarily unavailable. Please try again later.");
   const path = new URL(request.url).pathname;
-  const session = await readSession(request, db);
+  const session = await readSession(request, db, env);
   if (request.method === "GET" && path === "/api/auth/session") {
     await limit(db, `bootstrap:${ip(request)}`, 120, 900);
     await cleanup(db);
-    const user = session?.user_id ? await db.prepare("SELECT id, email, google_subject FROM users WHERE id = ?").bind(session.user_id).first<User>() : null;
+    const owner = siteOwner(request, env);
+    // Idempotent provisioning. Never promote an existing email account or replace a password.
+    if (owner && !session?.user) {
+      await db.prepare(`INSERT INTO users (id,email,username,role,created_at)
+        SELECT ?,?,'admin','admin',? WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = 'admin')
+        ON CONFLICT DO NOTHING`).bind(crypto.randomUUID(), owner, now()).run();
+    }
+    const user = session?.user;
     const csrf = randomToken();
     if (session) {
       await db.prepare("UPDATE sessions SET csrf_hash = ? WHERE token_hash = ?").bind(digest(csrf), session.token_hash).run();
-      return json({ csrf, user: user ? { email: user.email, provider: user.google_subject ? "google" : "email" } : null, googleConfigured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) });
+      return json({ csrf, user: user ? publicUser(user) : null, googleConfigured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) });
     }
     const fresh = await newSession(request, db, null, null);
     return json({ csrf: fresh.csrf, user: null, googleConfigured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) }, 200, { "Set-Cookie": fresh.cookie });
   }
   if (request.method === "GET" && path === "/api/auth/me") {
     if (!session?.user_id) throw new AuthError(401, "Sign in to see your account.");
-    const user = await db.prepare("SELECT email, created_at FROM users WHERE id = ?").bind(session.user_id).first();
+    const user = await db.prepare("SELECT email, username, role, created_at FROM users WHERE id = ?").bind(session.user_id).first();
     if (!user) throw new AuthError(401, "Please sign in again.");
     return json({ user });
+  }
+  if (request.method === "GET" && path === "/api/auth/overview") {
+    if (session?.user?.role !== "admin") throw new AuthError(403, "Administrator access required.");
+    await limit(db, `overview:${session.user.id}`, 90);
+    return json(await db.prepare(`SELECT (SELECT COUNT(*) FROM users) AS accounts,
+      (SELECT COUNT(*) FROM wardrobes) AS wardrobes, (SELECT COUNT(*) FROM wishlist_items) AS items`).first());
   }
   if (request.method === "GET" && path === "/api/auth/google/callback") return googleCallback(request, env, db, session);
   if (request.method !== "POST") throw new AuthError(405, "This action is not available.");
@@ -140,23 +182,34 @@ async function handle(request: Request, env: AuthEnv): Promise<Response> {
   }
   if (path !== "/api/auth/login" && path !== "/api/auth/signup") throw new AuthError(404, "This action is not available.");
   const signup = path.endsWith("/signup");
+  const login = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!signup && login === "admin") {
+    const owner = siteOwner(request, env);
+    if (owner) await limit(db, "account:admin", 10);
+    const admin = owner ? await db.prepare("SELECT * FROM users WHERE username = 'admin' AND role = 'admin' AND email = ?").bind(owner).first<User>() : null;
+    const password = typeof body.password === "string" && body.password.length <= 128 ? body.password : "";
+    const valid = await verifyPassword(password, admin ? env.ADMIN_PASSWORD_HASH! : null);
+    if (!admin || !valid) throw new AuthError(401, "Sign-in details are incorrect. Please try again.");
+    const fresh = await newSession(request, db, admin.id, session);
+    return json({ csrf: fresh.csrf, user: publicUser(admin) }, 200, { "Set-Cookie": fresh.cookie });
+  }
   const { email, password } = credentials(body, signup);
   await limit(db, `account:${email}`, 10);
   if (signup) await limit(db, `signup:${ip(request)}`, 5, 3600);
   let user = await db.prepare("SELECT * FROM users WHERE email = ?").bind(email).first<User>();
   if (signup) {
     const encoded = await hashPassword(password);
-    if (user) throw new AuthError(400, "We couldn't create an account with those details. Try signing in instead.");
+    if (user || email === env.ADMIN_OWNER_EMAIL?.trim().toLowerCase()) throw new AuthError(400, "We couldn't create an account with those details. Try signing in instead.");
     const id = crypto.randomUUID();
     const inserted = await db.prepare("INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(email) DO NOTHING RETURNING id").bind(id, email, encoded, now()).first();
     if (!inserted) throw new AuthError(400, "We couldn't create an account with those details. Try signing in instead.");
-    user = { id, email, password_hash: encoded, google_subject: null };
+    user = { id, email, password_hash: encoded, google_subject: null, username: null, role: "member" };
   } else {
     const valid = await verifyPassword(password, user?.password_hash || null);
-    if (!valid || !user) throw new AuthError(401, "Email or password isn't right. Please try again.");
+    if (!valid || !user || user.role !== "member") throw new AuthError(401, "Email or password isn't right. Please try again.");
   }
   const fresh = await newSession(request, db, user!.id, session, body.remember === true);
-  return json({ csrf: fresh.csrf, user: { email: user!.email, provider: "email" } }, signup ? 201 : 200, { "Set-Cookie": fresh.cookie });
+  return json({ csrf: fresh.csrf, user: publicUser(user) }, signup ? 201 : 200, { "Set-Cookie": fresh.cookie });
 }
 async function googleCallback(request: Request, env: AuthEnv, db: D1Database, session: Session | null) {
   const failed = () => new Response(null, { status: 303, headers: { Location: "/?auth=google_failed" } });
@@ -180,7 +233,7 @@ async function googleCallback(request: Request, env: AuthEnv, db: D1Database, se
     if (payload.email_verified !== true || typeof payload.email !== "string" || typeof payload.nonce !== "string" || !safeEqual(digest(payload.nonce), flow.nonce_hash) || typeof payload.sub !== "string" || !payload.sub || payload.sub.length > 255 || (payload.azp && payload.azp !== env.GOOGLE_CLIENT_ID)) return failed();
     if (Array.isArray(payload.aud) && payload.aud.length > 1 && payload.azp !== env.GOOGLE_CLIENT_ID) return failed();
     const email = payload.email.toLowerCase();
-    if (email.length > 254) return failed();
+    if (email.length > 254 || email === env.ADMIN_OWNER_EMAIL?.trim().toLowerCase()) return failed();
     let user = await db.prepare("SELECT * FROM users WHERE google_subject = ?").bind(payload.sub).first<User>();
     if (!user) {
       // Never silently link a Google identity to an existing password account.
@@ -188,6 +241,7 @@ async function googleCallback(request: Request, env: AuthEnv, db: D1Database, se
       user = inserted || await db.prepare("SELECT * FROM users WHERE google_subject = ?").bind(payload.sub).first<User>();
       if (!user) return failed();
     }
+    if (user.role !== "member") return failed();
     const fresh = await newSession(request, db, user.id, session);
     return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": fresh.cookie } });
   } catch { return failed(); }

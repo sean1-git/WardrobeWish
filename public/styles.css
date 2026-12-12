@@ -131,3 +131,6 @@ dialog .submit-button { margin-top: 10px; }
   .models-ready .model-figure { display: none; }
   .model-figure:first-child, .models-ready .model-figure:first-child { display: block; visibility: visible !important; }
 }
+
+.wardrobe-entry { position:absolute; right:140px; font-size:14px; text-underline-offset:5px; color:var(--ink); }
+@media(max-width:600px){ .wardrobe-entry{right:100px;top:72px;} }
